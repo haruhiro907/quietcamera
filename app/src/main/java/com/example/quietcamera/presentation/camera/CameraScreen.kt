@@ -136,6 +136,12 @@ import com.google.mlkit.vision.barcode.BarcodeScannerOptions
 import com.google.mlkit.vision.barcode.BarcodeScanning
 import com.google.mlkit.vision.barcode.common.Barcode
 import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.face.Face
+import com.google.mlkit.vision.face.FaceDetection
+import com.google.mlkit.vision.face.FaceDetectorOptions
+import com.google.mlkit.vision.text.TextRecognition
+import com.google.mlkit.vision.text.latin.TextRecognizerOptions
+import com.google.android.gms.tasks.Tasks
 import java.io.File
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -322,32 +328,79 @@ fun CameraScreen(
     var qrCandidateFrames by remember { mutableIntStateOf(0) }
     var qrLastSeenMs by remember { mutableLongStateOf(0L) }
 
-    /** 解析画像の座標（未回転）をプレビュー表示座標（px）へ変換する。 */
-    fun mapQrRectToView(
+    // ---- URL テキスト認識（OCR）＋トラッキング ----
+    var urlTracks by remember { mutableStateOf<List<UrlTrackUi>>(emptyList()) }
+    var urlNextId by remember { mutableIntStateOf(0) }
+    var ocrBusy by remember { mutableStateOf(false) }
+    var ocrLastMs by remember { mutableLongStateOf(0L) }
+
+    // ---- 笑顔シャッター（追加仕様：笑顔を検出したら自動撮影） ----
+    // smileLevel: 0=顔なし / 1=顔あり / 2=笑顔を検出中
+    var smileLevel by remember { mutableIntStateOf(0) }
+    var smileFrames by remember { mutableIntStateOf(0) }
+    var smileLastShotMs by remember { mutableLongStateOf(0L) }
+    var smileCaptureSeq by remember { mutableIntStateOf(0) }
+
+    /**
+     * 笑顔の判定: 笑顔の確率が最も高い顔で判定し、閾値以上が
+     * 3 フレーム続けば撮影をリクエストする。連写防止に
+     * 撮影後 4 秒は再トリガーしない。
+     */
+    fun handleSmileFaces(faces: List<Face>) {
+        if (panelOpen || appSettingsOpen || capturing ||
+            mode != ShootMode.PHOTO || countdown != null
+        ) {
+            smileLevel = 0
+            smileFrames = 0
+            return
+        }
+        val best = faces.mapNotNull { it.smilingProbability }.maxOrNull()
+        if (best == null) {
+            smileLevel = if (faces.isEmpty()) 0 else 1
+            smileFrames = 0
+            return
+        }
+        if (best >= 0.75f) {
+            smileLevel = 2
+            smileFrames++
+            val now = System.currentTimeMillis()
+            if (smileFrames >= 3 && now - smileLastShotMs > 4000) {
+                smileLastShotMs = now
+                smileFrames = 0
+                smileCaptureSeq++
+            }
+        } else {
+            smileLevel = 1
+            smileFrames = 0
+        }
+    }
+
+    /**
+     * 解析結果の座標をプレビュー表示座標（px）へ変換する。
+     * ML Kit の boundingBox は、InputImage に渡した回転を適用した後
+     * （＝正立した画像）の座標で返ってくる。ここで回転をかけ直すと
+     * 枠が左上へずれるため、回転は寸法の縦横入れ替えにだけ使う。
+     * プレビューは FILL_CENTER（短辺基準で拡大し中央で切り取る）前提。
+     */
+    fun mapImageRectToView(
         box: android.graphics.Rect, imageW: Int, imageH: Int, rotation: Int,
     ): Rect? {
         val viewW = previewSize.width
         val viewH = previewSize.height
         if (viewW == 0 || viewH == 0 || imageW == 0 || imageH == 0) return null
-        fun mapPoint(x: Float, y: Float): Offset = when (rotation) {
-            90 -> Offset(imageH - y, x)
-            180 -> Offset(imageW - x, imageH - y)
-            270 -> Offset(y, imageW - x)
-            else -> Offset(x, y)
-        }
         val upW = if (rotation == 90 || rotation == 270) imageH else imageW
         val upH = if (rotation == 90 || rotation == 270) imageW else imageH
         val scale = maxOf(viewW / upW.toFloat(), viewH / upH.toFloat())
         val dx = (viewW - upW * scale) / 2f
         val dy = (viewH - upH * scale) / 2f
-        fun toView(pt: Offset): Offset {
-            var vx = pt.x * scale + dx
-            val vy = pt.y * scale + dy
+        fun toView(x: Float, y: Float): Offset {
+            var vx = x * scale + dx
+            val vy = y * scale + dy
             if (useFrontCamera) vx = viewW - vx
             return Offset(vx, vy)
         }
-        val a = toView(mapPoint(box.left.toFloat(), box.top.toFloat()))
-        val b = toView(mapPoint(box.right.toFloat(), box.bottom.toFloat()))
+        val a = toView(box.left.toFloat(), box.top.toFloat())
+        val b = toView(box.right.toFloat(), box.bottom.toFloat())
         return Rect(
             minOf(a.x, b.x), minOf(a.y, b.y),
             maxOf(a.x, b.x), maxOf(a.y, b.y),
@@ -388,7 +441,7 @@ fun CameraScreen(
         val hits = barcodes.mapNotNull { barcode ->
             val raw = barcode.rawValue ?: return@mapNotNull null
             val box = barcode.boundingBox ?: return@mapNotNull null
-            val rect = mapQrRectToView(box, imageW, imageH, rotation)
+            val rect = mapImageRectToView(box, imageW, imageH, rotation)
                 ?: return@mapNotNull null
             Triple(raw, barcode, rect)
         }
@@ -424,6 +477,151 @@ fun CameraScreen(
         }
     }
 
+    /** URL の末尾に付いた余計な句読点などを取り除く。 */
+    fun cleanOcrUrl(raw: String): String {
+        var s = raw.trim()
+        val schemeIdx = s.indexOf("http")
+        if (schemeIdx > 0) s = s.substring(schemeIdx)
+        while (s.isNotEmpty() && s.last() in ".,;:!?)]}、。・…") {
+            s = s.dropLast(1)
+        }
+        return s
+    }
+
+    /** QR と OCR の重複判定用に URL を正規化する。 */
+    fun normalizeUrlKey(url: String): String =
+        url.trim().lowercase().removeSuffix("/")
+
+    fun rectIou(a: Rect, b: Rect): Float {
+        val left = maxOf(a.left, b.left)
+        val top = maxOf(a.top, b.top)
+        val right = minOf(a.right, b.right)
+        val bottom = minOf(a.bottom, b.bottom)
+        val inter = if (right > left && bottom > top) {
+            (right - left) * (bottom - top)
+        } else {
+            0f
+        }
+        val union = a.width * a.height + b.width * b.height - inter
+        return if (union > 0f) inter / union else 0f
+    }
+
+    /**
+     * OCR 結果から URL を抽出し、トラックと照合して位置を更新する。
+     * 照合は「同じ URL かつ IoU ≥ 0.2、または中心距離が近いもの」。
+     * 位置は指数平滑（α=0.45）でならし、検出が途切れても
+     * 約 0.9 秒は最後の位置を保持する。同時表示は最大 3 件。
+     */
+    fun handleTextUrls(
+        text: com.google.mlkit.vision.text.Text,
+        imageW: Int, imageH: Int, rotation: Int,
+    ) {
+        if (panelOpen || appSettingsOpen || capturing ||
+            mode != ShootMode.PHOTO
+        ) {
+            return
+        }
+        val now = System.currentTimeMillis()
+        val urlRegex = Regex("""https?://[^\s<>"']+""")
+        val detections = mutableListOf<Pair<String, Rect>>()
+        for (block in text.textBlocks) {
+            for (line in block.lines) {
+                val found = mutableListOf<Pair<String, android.graphics.Rect>>()
+                for (element in line.elements) {
+                    val box = element.boundingBox ?: continue
+                    urlRegex.find(element.text)?.let { m ->
+                        found += m.value to box
+                    }
+                }
+                if (found.isEmpty()) {
+                    val box = line.boundingBox
+                    if (box != null) {
+                        urlRegex.find(line.text)?.let { m ->
+                            found += m.value to box
+                        }
+                    }
+                }
+                for ((raw, box) in found) {
+                    val url = cleanOcrUrl(raw)
+                    val host = runCatching { Uri.parse(url).host }
+                        .getOrNull()
+                    if (host.isNullOrEmpty()) continue
+                    val rect = mapImageRectToView(box, imageW, imageH, rotation)
+                        ?: continue
+                    detections += url to rect
+                }
+            }
+        }
+        // 同一フレーム内の重複（同じ URL）は面積が最大のものを残す
+        val frameDetections = detections
+            .groupBy { it.first }
+            .map { (_, list) ->
+                list.maxByOrNull { it.second.width * it.second.height }!!
+            }
+        val updated = urlTracks.toMutableList()
+        val touchedIds = mutableSetOf<Int>()
+        for ((url, rect) in frameDetections) {
+            val match = updated
+                .filter { it.value == url && it.id !in touchedIds }
+                .map { track ->
+                    val iou = rectIou(track.rect, rect)
+                    val dx = track.rect.center.x - rect.center.x
+                    val dy = track.rect.center.y - rect.center.y
+                    val dist = kotlin.math.sqrt(dx * dx + dy * dy)
+                    val diag = kotlin.math.sqrt(
+                        track.rect.width * track.rect.width +
+                            track.rect.height * track.rect.height
+                    )
+                    Triple(track, iou, dist to diag)
+                }
+                .filter { (_, iou, dd) ->
+                    iou >= 0.2f || dd.first <= dd.second * 0.6f
+                }
+                .maxByOrNull { it.second }
+                ?.first
+            if (match != null) {
+                val alpha = 0.45f
+                val smoothed = Rect(
+                    match.rect.left + (rect.left - match.rect.left) * alpha,
+                    match.rect.top + (rect.top - match.rect.top) * alpha,
+                    match.rect.right + (rect.right - match.rect.right) * alpha,
+                    match.rect.bottom + (rect.bottom - match.rect.bottom) * alpha,
+                )
+                val idx = updated.indexOfFirst { it.id == match.id }
+                updated[idx] = match.copy(
+                    rect = smoothed,
+                    lastSeenMs = now,
+                    stableFrames = match.stableFrames + 1,
+                )
+                touchedIds += match.id
+            } else {
+                val host = runCatching { Uri.parse(url).host }.getOrNull()
+                val track = UrlTrackUi(
+                    id = urlNextId++,
+                    value = url,
+                    domain = host,
+                    rect = rect,
+                    lastSeenMs = now,
+                    stableFrames = 1,
+                )
+                updated += track
+                touchedIds += track.id
+            }
+        }
+        // 検出が途切れて 0.9 秒を超えたトラックは破棄する
+        updated.removeAll { now - it.lastSeenMs > 900 }
+        // 同時表示は最大 3 件（最近見えたものを優先）
+        if (updated.size > 3) {
+            val keep = updated
+                .sortedByDescending { it.lastSeenMs }
+                .take(3)
+                .map { it.id }
+                .toSet()
+            updated.removeAll { it.id !in keep }
+        }
+        urlTracks = updated
+    }
+
     val barcodeScanner = remember {
         BarcodeScanning.getClient(
             BarcodeScannerOptions.Builder()
@@ -433,6 +631,28 @@ fun CameraScreen(
     }
     DisposableEffect(Unit) {
         onDispose { barcodeScanner.close() }
+    }
+
+    val faceDetector = remember {
+        FaceDetection.getClient(
+            FaceDetectorOptions.Builder()
+                .setPerformanceMode(FaceDetectorOptions.PERFORMANCE_MODE_FAST)
+                .setClassificationMode(
+                    FaceDetectorOptions.CLASSIFICATION_MODE_ALL
+                )
+                .setMinFaceSize(0.15f)
+                .build()
+        )
+    }
+    DisposableEffect(Unit) {
+        onDispose { faceDetector.close() }
+    }
+
+    val textRecognizer = remember {
+        TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+    }
+    DisposableEffect(Unit) {
+        onDispose { textRecognizer.close() }
     }
 
     val imageAnalysis = remember {
@@ -458,8 +678,12 @@ fun CameraScreen(
             .build()
     }
 
-    LaunchedEffect(settings.qrEnabled) {
-        if (settings.qrEnabled) {
+    LaunchedEffect(
+        settings.qrEnabled, settings.smileEnabled, settings.urlTextEnabled
+    ) {
+        if (settings.qrEnabled || settings.smileEnabled ||
+            settings.urlTextEnabled
+        ) {
             imageAnalysis.setAnalyzer(
                 ContextCompat.getMainExecutor(context),
             ) { proxy ->
@@ -470,17 +694,50 @@ fun CameraScreen(
                     val rotation = proxy.imageInfo.rotationDegrees
                     val w = proxy.width
                     val h = proxy.height
-                    barcodeScanner.process(
-                        InputImage.fromMediaImage(mediaImage, rotation)
-                    )
-                        .addOnSuccessListener { barcodes ->
-                            handleQrBarcodes(barcodes, w, h, rotation)
+                    val image = InputImage.fromMediaImage(mediaImage, rotation)
+                    val tasks = mutableListOf<com.google.android.gms.tasks.Task<*>>()
+                    if (settings.qrEnabled) {
+                        tasks += barcodeScanner.process(image)
+                            .addOnSuccessListener { barcodes ->
+                                handleQrBarcodes(barcodes, w, h, rotation)
+                            }
+                    }
+                    if (settings.smileEnabled) {
+                        tasks += faceDetector.process(image)
+                            .addOnSuccessListener { faces ->
+                                handleSmileFaces(faces)
+                            }
+                    }
+                    if (settings.urlTextEnabled && !ocrBusy) {
+                        val nowMs = System.currentTimeMillis()
+                        if (nowMs - ocrLastMs >= 220) {
+                            ocrLastMs = nowMs
+                            ocrBusy = true
+                            tasks += textRecognizer.process(image)
+                                .addOnSuccessListener { text ->
+                                    handleTextUrls(text, w, h, rotation)
+                                }
+                                .addOnCompleteListener { ocrBusy = false }
                         }
-                        .addOnCompleteListener { proxy.close() }
+                    }
+                    if (tasks.isEmpty()) {
+                        proxy.close()
+                    } else {
+                        Tasks.whenAllComplete(tasks)
+                            .addOnCompleteListener { proxy.close() }
+                    }
                 }
             }
         } else {
             imageAnalysis.clearAnalyzer()
+        }
+    }
+
+    // パネル表示中・設定 OFF・動画モードでは笑顔の状態を消す
+    LaunchedEffect(panelOpen, settings.smileEnabled, mode) {
+        if (panelOpen || !settings.smileEnabled || mode != ShootMode.PHOTO) {
+            smileLevel = 0
+            smileFrames = 0
         }
     }
 
@@ -507,6 +764,18 @@ fun CameraScreen(
             ) {
                 qrTarget = null
             }
+            if (urlTracks.isNotEmpty()) {
+                val nowMs = System.currentTimeMillis()
+                val alive = urlTracks.filter { nowMs - it.lastSeenMs <= 900 }
+                if (alive.size != urlTracks.size) urlTracks = alive
+            }
+        }
+    }
+
+    // パネル表示中・設定 OFF・動画モードでは URL トラックを消す
+    LaunchedEffect(panelOpen, settings.urlTextEnabled, mode) {
+        if (panelOpen || !settings.urlTextEnabled || mode != ShootMode.PHOTO) {
+            if (urlTracks.isNotEmpty()) urlTracks = emptyList()
         }
     }
 
@@ -601,7 +870,7 @@ fun CameraScreen(
     }
 
     // カメラのバインド（前後切替・アスペクト比・画質・モードの変更で再バインド）
-    LaunchedEffect(cameraGranted, useFrontCamera, imageCapture, mode, settings.qrEnabled) {
+    LaunchedEffect(cameraGranted, useFrontCamera, imageCapture, mode, settings.qrEnabled, settings.smileEnabled, settings.urlTextEnabled) {
         if (!cameraGranted) return@LaunchedEffect
         previewReady = false
         val future = ProcessCameraProvider.getInstance(context)
@@ -623,7 +892,7 @@ fun CameraScreen(
                     imageCapture.setScreenFlash(
                         if (useFrontCamera) screenFlashView.screenFlash else null
                     )
-                    if (settings.qrEnabled) {
+                    if (settings.qrEnabled || settings.smileEnabled || settings.urlTextEnabled) {
                         provider.bindToLifecycle(
                             lifecycleOwner, selector, preview, imageCapture,
                             imageAnalysis,
@@ -1006,6 +1275,11 @@ fun CameraScreen(
         doCapture()
     }
 
+    // 笑顔シャッターの撮影リクエストを通常のシャッター動作につなぐ
+    LaunchedEffect(smileCaptureSeq) {
+        if (smileCaptureSeq > 0) onShutter()
+    }
+
     fun openThumbnail() {
         val uri = lastSavedUri ?: return
         if (keyguardLocked) return // 4.8: ロック中は写真アプリを開かない
@@ -1212,6 +1486,94 @@ fun CameraScreen(
                     }
                 }
             }
+            // URL テキスト認識（OCR）の追跡枠とリンクバナー。
+            // QR と同じ URL のときは QR 側を優先して重複表示しない
+            if (settings.urlTextEnabled && mode == ShootMode.PHOTO && !panelOpen) {
+                val qrKey = qrTarget?.let { normalizeUrlKey(it.value) }
+                val visibleTracks = urlTracks.filter { track ->
+                    track.stableFrames >= 2 &&
+                        (qrKey == null ||
+                            normalizeUrlKey(track.value) != qrKey)
+                }
+                if (visibleTracks.isNotEmpty()) {
+                    Box(Modifier.fillMaxSize()) {
+                        visibleTracks.forEach { track ->
+                            QrCornerFrame(rect = track.rect)
+                        }
+                    }
+                    val primary = visibleTracks.maxWithOrNull(
+                        compareBy({ it.stableFrames }, { it.lastSeenMs })
+                    )
+                    if (primary != null) {
+                        Box(
+                            Modifier
+                                .align(Alignment.TopCenter)
+                        ) {
+                            QrBanner(
+                                target = QrTargetUi(
+                                    value = primary.value,
+                                    domain = primary.domain,
+                                    openable = true,
+                                    rect = primary.rect,
+                                ),
+                                onOpen = { openQrUrl(primary.value) },
+                                onCopy = { copyQrText(primary.value) },
+                                onShare = { shareQrText(primary.value) },
+                                modifier = Modifier
+                                    .padding(
+                                        top = if (qrTarget != null) 64.dp else 9.dp,
+                                        start = 23.dp,
+                                        end = 23.dp,
+                                    ),
+                            )
+                        }
+                    }
+                }
+            }
+            // 笑顔シャッターの状態表示（ファインダー上端の内側、QR バナーと共存時は下げる）
+            if (settings.smileEnabled && mode == ShootMode.PHOTO && !panelOpen) {
+                AnimatedVisibility(
+                    visible = smileLevel > 0,
+                    enter = fadeIn(tween(120)),
+                    exit = fadeOut(tween(120)),
+                    modifier = Modifier.align(Alignment.TopCenter),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .padding(
+                                top = if (qrTarget != null) 64.dp else 9.dp,
+                            )
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(Color.Black.copy(alpha = 0.55f))
+                            .padding(horizontal = 12.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Box(
+                            Modifier
+                                .size(9.dp)
+                                .clip(CircleShape)
+                                .background(
+                                    if (smileLevel >= 2) {
+                                        Color(0xFFFFD60A)
+                                    } else {
+                                        Color.White
+                                    }
+                                ),
+                        )
+                        Text(
+                            text = if (smileLevel >= 2) {
+                                "笑顔を検出中…そのまま！"
+                            } else {
+                                "笑顔シャッター ON"
+                            },
+                            color = Color.White,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(start = 6.dp),
+                        )
+                    }
+                }
+            }
             // ズームピル / ダイヤルはプレビューの内側下部（パネル開時は隠す）。
             // padding 計算では実機で位置が変わらなかったため、動画タイマーで
             // 実績のある offset 方式で +292px 下げ、中心を y=1737 に合わせる
@@ -1314,6 +1676,8 @@ fun CameraScreen(
                     onGrid = { scope.launch { settingsStore.setGridEnabled(it) } },
                     onLevel = { scope.launch { settingsStore.setLevelEnabled(it) } },
                     onQrEnabled = { scope.launch { settingsStore.setQrEnabled(it) } },
+                    onSmileEnabled = { scope.launch { settingsStore.setSmileEnabled(it) } },
+                    onUrlTextEnabled = { scope.launch { settingsStore.setUrlTextEnabled(it) } },
                     onQuality = { scope.launch { settingsStore.setQuality(it) } },
                     onSoundEnabled = {
                         scope.launch { settingsStore.setSoundEnabled(it) }
