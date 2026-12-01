@@ -12,8 +12,8 @@ android {
         applicationId = "com.example.quietcamera"
         minSdk = 30
         targetSdk = 36
-        versionCode = 25
-        versionName = "1.1.0"
+        versionCode = 28
+        versionName = "1.3.0"
     }
 
     buildTypes {
@@ -55,6 +55,8 @@ dependencies {
     implementation(libs.androidx.camera.video)
     implementation(libs.androidx.datastore.preferences)
     implementation(libs.mlkit.barcode.scanning)
+    implementation(libs.mlkit.face.detection)
+    implementation(libs.mlkit.text.recognition)
 
     debugImplementation(libs.androidx.compose.ui.tooling)
 }
