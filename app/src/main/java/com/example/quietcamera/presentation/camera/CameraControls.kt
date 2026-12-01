@@ -704,6 +704,8 @@ fun SettingsPanel(
     onGrid: (Boolean) -> Unit,
     onLevel: (Boolean) -> Unit,
 onQrEnabled: (Boolean) -> Unit,
+    onSmileEnabled: (Boolean) -> Unit,
+    onUrlTextEnabled: (Boolean) -> Unit,
     onQuality: (CaptureQuality) -> Unit,
     onSoundEnabled: (Boolean) -> Unit,
     onSoundVolume: (Float) -> Unit,
@@ -769,6 +771,20 @@ SegmentedControl(
 options = ON_OFF,
 selectedIndex = onOffIndex(settings.qrEnabled),
 onSelect = { onQrEnabled(it == 1) },
+)
+}
+SettingRow("笑顔シャッター") {
+SegmentedControl(
+options = ON_OFF,
+selectedIndex = onOffIndex(settings.smileEnabled),
+onSelect = { onSmileEnabled(it == 1) },
+)
+}
+SettingRow("URLテキスト認識") {
+SegmentedControl(
+options = ON_OFF,
+selectedIndex = onOffIndex(settings.urlTextEnabled),
+onSelect = { onUrlTextEnabled(it == 1) },
 )
 }
         SettingRow("シャッター音") {
@@ -906,6 +922,16 @@ val value: String,
 val domain: String?,
 val openable: Boolean,
 val rect: Rect,
+)
+
+/** OCR で検出した URL の追跡対象。rect は平滑化済みプレビュー座標（px）。 */
+data class UrlTrackUi(
+val id: Int,
+val value: String,
+val domain: String?,
+val rect: Rect,
+val lastSeenMs: Long,
+val stableFrames: Int,
 )
 
 /** 検出枠：対象 QR を黄色の角括弧（四隅のみ）で囲む。 */
