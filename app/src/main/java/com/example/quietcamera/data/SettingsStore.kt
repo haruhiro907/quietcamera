@@ -47,6 +47,8 @@ data class AppSettings(
     val mirrorFrontPhoto: Boolean = false,
     val geotagEnabled: Boolean = false,
     val qrEnabled: Boolean = true,
+    val smileEnabled: Boolean = false,
+    val urlTextEnabled: Boolean = true,
 )
 
 private val Context.appDataStore by preferencesDataStore(name = "quiet_camera_settings")
@@ -69,6 +71,8 @@ class SettingsStore(private val context: Context) {
         val MIRROR_FRONT = booleanPreferencesKey("mirror_front_photo")
         val GEOTAG_ENABLED = booleanPreferencesKey("geotag_enabled")
         val QR_ENABLED = booleanPreferencesKey("qr_enabled")
+        val SMILE_ENABLED = booleanPreferencesKey("smile_enabled")
+        val URL_TEXT_ENABLED = booleanPreferencesKey("url_text_enabled")
     }
 
     val settings: Flow<AppSettings> = context.appDataStore.data.map { prefs ->
@@ -95,6 +99,8 @@ class SettingsStore(private val context: Context) {
             mirrorFrontPhoto = prefs[Keys.MIRROR_FRONT] ?: false,
             geotagEnabled = prefs[Keys.GEOTAG_ENABLED] ?: false,
             qrEnabled = prefs[Keys.QR_ENABLED] ?: true,
+            smileEnabled = prefs[Keys.SMILE_ENABLED] ?: false,
+            urlTextEnabled = prefs[Keys.URL_TEXT_ENABLED] ?: true,
         )
     }
 
@@ -150,6 +156,14 @@ class SettingsStore(private val context: Context) {
 
     suspend fun setQrEnabled(enabled: Boolean) {
         context.appDataStore.edit { it[Keys.QR_ENABLED] = enabled }
+    }
+
+    suspend fun setUrlTextEnabled(enabled: Boolean) {
+        context.appDataStore.edit { it[Keys.URL_TEXT_ENABLED] = enabled }
+    }
+
+    suspend fun setSmileEnabled(enabled: Boolean) {
+        context.appDataStore.edit { it[Keys.SMILE_ENABLED] = enabled }
     }
 
     suspend fun clearAll() {
